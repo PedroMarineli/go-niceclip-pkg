@@ -256,7 +256,7 @@ func (s *Store) importV3FilesToPostgresLocked() {
 				if rec.ClipData.RawVideoURL == "" || strings.Contains(rec.ClipData.RawVideoURL, `\`) {
 					base := media.CleanBaseName(rec.SrcVideoPath)
 					if base == "" || base == "." {
-						base = "Timeline 1.mov"
+						base = "video.mp4"
 					}
 					rec.ClipData.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", base)
 				}
@@ -280,7 +280,7 @@ func (s *Store) importV3FilesToPostgresLocked() {
 					if jobCopy.RawVideoURL != "" {
 						videoName = media.CleanBaseName(jobCopy.RawVideoURL)
 					} else {
-						videoName = "Timeline 1.mov"
+						videoName = "video.mp4"
 					}
 				}
 				if jobCopy.VideoPath == "" {
@@ -391,7 +391,7 @@ func (s *Store) reloadFromPostgresLocked() {
 				if cd.RawVideoURL == "" || strings.Contains(cd.RawVideoURL, `\`) {
 					base := media.CleanBaseName(r["src_video_path"])
 					if base == "" || base == "." {
-						base = "Timeline 1.mov"
+						base = "video.mp4"
 					}
 					cd.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", base)
 				}
@@ -839,7 +839,7 @@ func (s *Store) ListAllClips() []models.ClipData {
 		if c.RawVideoURL == "" || strings.Contains(c.RawVideoURL, `\`) {
 			fname := media.CleanBaseName(entry.SrcVideoPath)
 			if fname == "" || fname == "." {
-				fname = "Timeline 1.mov"
+				fname = "video.mp4"
 			}
 			c.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", fname)
 		}

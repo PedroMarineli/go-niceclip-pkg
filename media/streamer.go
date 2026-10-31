@@ -107,9 +107,13 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 		filepath.Join(mediaDir, "overlays"),
 		cacheDir,
 		"/host_videos",
-		"/host_shorts",
-		"/host_shorts/niceclip v3/backend/data/media",
-		"/host_shorts/niceclip v3/backend/data/exports",
+	}
+	if envExtra := os.Getenv("EXTRA_MEDIA_DIRS"); envExtra != "" {
+		for _, d := range strings.Split(envExtra, ",") {
+			if trimmed := strings.TrimSpace(d); trimmed != "" {
+				candidateDirs = append(candidateDirs, trimmed)
+			}
+		}
 	}
 
 	baseName := CleanBaseName(decoded)
@@ -134,7 +138,7 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 		}
 	}
 
-	// 2. Busca nos caminhos extras registrados em Jobs / Clips (normalizando caminhos Windows para /host_videos)
+	// 2. Busca nos caminhos extras registrados em Jobs / Clips
 	cleanTarget := strings.ToLower(baseName)
 	cleanStem := strings.TrimSuffix(cleanTarget, filepath.Ext(cleanTarget))
 	for _, p := range extraPaths {
@@ -150,44 +154,26 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 				}
 				return p
 			}
-			// Se o caminho original era do Windows (ex: C:\Users\pedro\Videos\Timeline 1.mov), verifica em /host_videos
-			hostCand := filepath.Join("/host_videos", CleanBaseName(p))
-			if info, err := os.Stat(hostCand); err == nil && !info.IsDir() {
-				return hostCand
-			}
-		}
-	}
-
-	// 3. Pastas de usuário padrão do Windows (quando rodando fora do container)
-	if home, err := os.UserHomeDir(); err == nil && baseName != "" {
-		userDirs := []string{
-			filepath.Join(home, "Videos"),
-			filepath.Join(home, "Downloads"),
-			filepath.Join(home, "Desktop"),
-			filepath.Join(home, "OneDrive", "Desktop", "shorts"),
-			filepath.Join(home, "OneDrive", "Desktop"),
-		}
-		for _, udir := range userDirs {
-			cand := filepath.Join(udir, baseName)
-			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-				if abs, err := filepath.Abs(cand); err == nil {
-					return abs
+			for _, dir := range []string{mediaDir, "/host_videos"} {
+				cand := filepath.Join(dir, CleanBaseName(p))
+				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+					return cand
 				}
-				return cand
 			}
 		}
 	}
 
-	// 4. Fallback inteligente para vídeos cached_*.mp4 legados que já foram limpos do cache na v3:
-	// usa o vídeo real do usuário em /host_videos (Timeline 1.mov ou shorts.mp4)
+	// 3. Fallback dinâmico: caso um vídeo legado cached_*.mp4 tenha sido limpo do cache,
+	// seleciona dinamicamente o primeiro vídeo disponível em mediaDir ou /host_videos.
 	if strings.HasPrefix(cleanTarget, "cached_") || strings.HasSuffix(cleanTarget, ".mp4") || strings.HasSuffix(cleanTarget, ".mov") {
-		for _, fallback := range []string{
-			"/host_videos/Timeline 1.mov",
-			"/host_videos/shorts.mp4",
-			"/host_videos/short1.mov",
-		} {
-			if info, err := os.Stat(fallback); err == nil && !info.IsDir() {
-				return fallback
+		for _, dir := range []string{mediaDir, "/host_videos"} {
+			if entries, err := os.ReadDir(dir); err == nil {
+				for _, e := range entries {
+					low := strings.ToLower(e.Name())
+					if !e.IsDir() && (strings.HasSuffix(low, ".mp4") || strings.HasSuffix(low, ".mov") || strings.HasSuffix(low, ".mkv") || strings.HasSuffix(low, ".webm")) {
+						return filepath.Join(dir, e.Name())
+					}
+				}
 			}
 		}
 	}
