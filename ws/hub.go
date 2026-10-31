@@ -198,6 +198,10 @@ func (h *Hub) Unregister(jobID string, client *ClientConn) {
 	_ = client.Close()
 }
 
+// GlobalChannel é o canal especial que recebe TODOS os eventos de todos os jobs/renders
+// (usado pelo painel de monitoramento em tempo real do estúdio).
+const GlobalChannel = "*"
+
 func (h *Hub) Broadcast(event models.JobProgressEvent) {
 	payload, err := json.Marshal(event)
 	if err != nil {
@@ -205,22 +209,35 @@ func (h *Hub) Broadcast(event models.JobProgressEvent) {
 	}
 	msg := string(payload)
 
-	h.mu.RLock()
-	connsMap, ok := h.clients[event.JobID]
-	if !ok {
+	for _, channel := range []string{event.JobID, GlobalChannel} {
+		h.mu.RLock()
+		connsMap, ok := h.clients[channel]
+		if !ok {
+			h.mu.RUnlock()
+			continue
+		}
+		conns := make([]*ClientConn, 0, len(connsMap))
+		for c := range connsMap {
+			conns = append(conns, c)
+		}
 		h.mu.RUnlock()
-		return
-	}
-	conns := make([]*ClientConn, 0, len(connsMap))
-	for c := range connsMap {
-		conns = append(conns, c)
-	}
-	h.mu.RUnlock()
 
-	for _, c := range conns {
-		if err := c.WriteText(msg); err != nil {
-			h.Unregister(event.JobID, c)
+		for _, c := range conns {
+			if err := c.WriteText(msg); err != nil {
+				h.Unregister(channel, c)
+			}
 		}
 	}
+}
+
+// ClientCount retorna o total de conexões WebSocket ativas.
+func (h *Hub) ClientCount() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	n := 0
+	for _, m := range h.clients {
+		n += len(m)
+	}
+	return n
 }
 
