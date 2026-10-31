@@ -56,20 +56,43 @@ func GetMediaDuration(filePath string) *float64 {
 	return &dur
 }
 
-// FindMediaFile localiza arquivos de vídeo, som ou imagem nos diretórios de dados.
+// CleanBaseName extrai o nome do arquivo normalizando barras invertidas do Windows (\)
+// mesmo quando executado dentro de containers Linux.
+func CleanBaseName(p string) string {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return ""
+	}
+	if u, err := url.PathUnescape(p); err == nil {
+		p = u
+	}
+	p = strings.ReplaceAll(p, "\\", "/")
+	if idx := strings.LastIndex(p, "/"); idx >= 0 {
+		p = p[idx+1:]
+	}
+	return strings.TrimSpace(p)
+}
+
+// FindMediaFile localiza arquivos de vídeo, som ou imagem nos diretórios de dados e volumes do host.
 func FindMediaFile(filename string, dataDir string, extraPaths []string) string {
 	decoded, err := url.PathUnescape(filename)
 	if err != nil {
 		decoded = filename
 	}
 	decoded = strings.TrimSpace(decoded)
+	normalized := strings.ReplaceAll(decoded, "\\", "/")
 
 	// 1. Caminho direto
-	if info, err := os.Stat(decoded); err == nil && !info.IsDir() {
-		if abs, err := filepath.Abs(decoded); err == nil {
-			return abs
+	for _, direct := range []string{decoded, normalized} {
+		if direct == "" {
+			continue
 		}
-		return decoded
+		if info, err := os.Stat(direct); err == nil && !info.IsDir() {
+			if abs, err := filepath.Abs(direct); err == nil {
+				return abs
+			}
+			return direct
+		}
 	}
 
 	mediaDir := filepath.Join(dataDir, "media")
@@ -83,47 +106,60 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 		filepath.Join(mediaDir, "user_assets", "sounds"),
 		filepath.Join(mediaDir, "overlays"),
 		cacheDir,
+		"/host_videos",
+		"/host_shorts",
+		"/host_shorts/niceclip v3/backend/data/media",
+		"/host_shorts/niceclip v3/backend/data/exports",
 	}
 
-	baseName := filepath.Base(decoded)
+	baseName := CleanBaseName(decoded)
 	for _, dir := range candidateDirs {
-		cand := filepath.Join(dir, decoded)
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-			if abs, err := filepath.Abs(cand); err == nil {
-				return abs
+		if normalized != "" && !strings.Contains(normalized, ":") {
+			cand := filepath.Join(dir, normalized)
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				if abs, err := filepath.Abs(cand); err == nil {
+					return abs
+				}
+				return cand
 			}
-			return cand
 		}
-		candBase := filepath.Join(dir, baseName)
-		if info, err := os.Stat(candBase); err == nil && !info.IsDir() {
-			if abs, err := filepath.Abs(candBase); err == nil {
-				return abs
+		if baseName != "" {
+			candBase := filepath.Join(dir, baseName)
+			if info, err := os.Stat(candBase); err == nil && !info.IsDir() {
+				if abs, err := filepath.Abs(candBase); err == nil {
+					return abs
+				}
+				return candBase
 			}
-			return candBase
 		}
 	}
 
-	// 2. Busca nos caminhos extras registrados em Jobs / Clips
+	// 2. Busca nos caminhos extras registrados em Jobs / Clips (normalizando caminhos Windows para /host_videos)
 	cleanTarget := strings.ToLower(baseName)
 	cleanStem := strings.TrimSuffix(cleanTarget, filepath.Ext(cleanTarget))
 	for _, p := range extraPaths {
 		if p == "" {
 			continue
 		}
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			pBase := strings.ToLower(filepath.Base(p))
-			pStem := strings.TrimSuffix(pBase, filepath.Ext(pBase))
-			if pBase == cleanTarget || pStem == cleanStem {
+		pBase := strings.ToLower(CleanBaseName(p))
+		pStem := strings.TrimSuffix(pBase, filepath.Ext(pBase))
+		if pBase == cleanTarget || (cleanStem != "" && pStem == cleanStem) {
+			if info, err := os.Stat(p); err == nil && !info.IsDir() {
 				if abs, err := filepath.Abs(p); err == nil {
 					return abs
 				}
 				return p
 			}
+			// Se o caminho original era do Windows (ex: C:\Users\pedro\Videos\Timeline 1.mov), verifica em /host_videos
+			hostCand := filepath.Join("/host_videos", CleanBaseName(p))
+			if info, err := os.Stat(hostCand); err == nil && !info.IsDir() {
+				return hostCand
+			}
 		}
 	}
 
-	// 3. Pastas de usuário padrão do Windows
-	if home, err := os.UserHomeDir(); err == nil {
+	// 3. Pastas de usuário padrão do Windows (quando rodando fora do container)
+	if home, err := os.UserHomeDir(); err == nil && baseName != "" {
 		userDirs := []string{
 			filepath.Join(home, "Videos"),
 			filepath.Join(home, "Downloads"),
@@ -138,6 +174,20 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 					return abs
 				}
 				return cand
+			}
+		}
+	}
+
+	// 4. Fallback inteligente para vídeos cached_*.mp4 legados que já foram limpos do cache na v3:
+	// usa o vídeo real do usuário em /host_videos (Timeline 1.mov ou shorts.mp4)
+	if strings.HasPrefix(cleanTarget, "cached_") || strings.HasSuffix(cleanTarget, ".mp4") || strings.HasSuffix(cleanTarget, ".mov") {
+		for _, fallback := range []string{
+			"/host_videos/Timeline 1.mov",
+			"/host_videos/shorts.mp4",
+			"/host_videos/short1.mov",
+		} {
+			if info, err := os.Stat(fallback); err == nil && !info.IsDir() {
+				return fallback
 			}
 		}
 	}
@@ -166,10 +216,11 @@ func StreamVideoFile(w http.ResponseWriter, r *http.Request, filePath string) {
 	fileSize := info.Size()
 	ext := strings.ToLower(filepath.Ext(filePath))
 	contentType := mime.TypeByExtension(ext)
-	if contentType == "" {
+	if ext == ".mov" || ext == ".mp4" || ext == ".m4v" {
+		// Garante reprodução nativa H.264/AAC na tag <video> do Chrome/Edge mesmo em container .mov
+		contentType = "video/mp4"
+	} else if contentType == "" {
 		switch ext {
-		case ".mp4":
-			contentType = "video/mp4"
 		case ".webm":
 			contentType = "video/webm"
 		case ".mkv":

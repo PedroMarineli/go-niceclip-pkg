@@ -253,10 +253,10 @@ func (s *Store) importV3FilesToPostgresLocked() {
 				if rec.ClipData.ClipID == "" {
 					rec.ClipData.ClipID = k
 				}
-				if rec.ClipData.RawVideoURL == "" {
-					base := filepath.Base(rec.SrcVideoPath)
+				if rec.ClipData.RawVideoURL == "" || strings.Contains(rec.ClipData.RawVideoURL, `\`) {
+					base := media.CleanBaseName(rec.SrcVideoPath)
 					if base == "" || base == "." {
-						base = "cached_02a8a3f9a88c0682.mp4"
+						base = "Timeline 1.mov"
 					}
 					rec.ClipData.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", base)
 				}
@@ -275,22 +275,22 @@ func (s *Store) importV3FilesToPostgresLocked() {
 				if jobCopy.JobID == "" {
 					jobCopy.JobID = k
 				}
-				videoName := filepath.Base(jobCopy.VideoPath)
+				videoName := media.CleanBaseName(jobCopy.VideoPath)
 				if videoName == "" || videoName == "." {
 					if jobCopy.RawVideoURL != "" {
-						videoName = filepath.Base(jobCopy.RawVideoURL)
+						videoName = media.CleanBaseName(jobCopy.RawVideoURL)
 					} else {
-						videoName = "cached_02a8a3f9a88c0682.mp4"
+						videoName = "Timeline 1.mov"
 					}
 				}
 				if jobCopy.VideoPath == "" {
 					jobCopy.VideoPath = filepath.Join(s.MediaDir, videoName)
 				}
-				if jobCopy.RawVideoURL == "" {
+				if jobCopy.RawVideoURL == "" || strings.Contains(jobCopy.RawVideoURL, `\`) {
 					jobCopy.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", videoName)
 				}
 				for idx := range jobCopy.Clips {
-					if jobCopy.Clips[idx].RawVideoURL == "" {
+					if jobCopy.Clips[idx].RawVideoURL == "" || strings.Contains(jobCopy.Clips[idx].RawVideoURL, `\`) {
 						jobCopy.Clips[idx].RawVideoURL = jobCopy.RawVideoURL
 					}
 				}
@@ -388,10 +388,10 @@ func (s *Store) reloadFromPostgresLocked() {
 		for _, r := range rows {
 			var cd models.ClipData
 			if json.Unmarshal([]byte(r["clip_data"]), &cd) == nil {
-				if cd.RawVideoURL == "" {
-					base := filepath.Base(r["src_video_path"])
+				if cd.RawVideoURL == "" || strings.Contains(cd.RawVideoURL, `\`) {
+					base := media.CleanBaseName(r["src_video_path"])
 					if base == "" || base == "." {
-						base = "cached_02a8a3f9a88c0682.mp4"
+						base = "Timeline 1.mov"
 					}
 					cd.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", base)
 				}
@@ -836,10 +836,10 @@ func (s *Store) ListAllClips() []models.ClipData {
 	res := make([]models.ClipData, 0, len(s.Clips))
 	for _, entry := range s.Clips {
 		c := entry.ClipData
-		if c.RawVideoURL == "" {
-			fname := filepath.Base(entry.SrcVideoPath)
+		if c.RawVideoURL == "" || strings.Contains(c.RawVideoURL, `\`) {
+			fname := media.CleanBaseName(entry.SrcVideoPath)
 			if fname == "" || fname == "." {
-				fname = "cached_02a8a3f9a88c0682.mp4"
+				fname = "Timeline 1.mov"
 			}
 			c.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", fname)
 		}
@@ -877,8 +877,8 @@ func (s *Store) ListLives() []models.LiveGroup {
 
 	for jobID, job := range s.Jobs {
 		rawURL := job.RawVideoURL
-		if rawURL == "" && job.VideoPath != "" {
-			rawURL = fmt.Sprintf("http://localhost:8000/media/%s", filepath.Base(job.VideoPath))
+		if (rawURL == "" || strings.Contains(rawURL, `\`)) && job.VideoPath != "" {
+			rawURL = fmt.Sprintf("http://localhost:8000/media/%s", media.CleanBaseName(job.VideoPath))
 		}
 		title := job.VideoTitle
 		if title == "" {
@@ -891,7 +891,7 @@ func (s *Store) ListLives() []models.LiveGroup {
 		clips := make([]models.ClipData, len(job.Clips))
 		copy(clips, job.Clips)
 		for idx := range clips {
-			if clips[idx].RawVideoURL == "" {
+			if clips[idx].RawVideoURL == "" || strings.Contains(clips[idx].RawVideoURL, `\`) {
 				clips[idx].RawVideoURL = rawURL
 			}
 		}
