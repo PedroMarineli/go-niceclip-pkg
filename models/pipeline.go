@@ -67,3 +67,4 @@ type RenderResultEvent struct {
 	DurationSec    float64 `json:"duration_sec,omitempty"`
 	Error          string  `json:"error,omitempty"`
 }
+
