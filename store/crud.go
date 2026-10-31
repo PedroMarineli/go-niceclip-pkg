@@ -165,7 +165,7 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 	}
 
 	liveTitle := "Live Stream"
-	rawVideoURL := "http://localhost:8000/media/cached_02a8a3f9a88c0682.mp4"
+	rawVideoURL := ""
 	var srcVideoPath string
 
 	if job, ok := s.Jobs[targetJobID]; ok {
@@ -191,13 +191,6 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 		}
 	}
 
-	if srcVideoPath == "" {
-		cand := filepath.Join(s.MediaDir, "cached_02a8a3f9a88c0682.mp4")
-		if _, err := os.Stat(cand); err == nil {
-			srcVideoPath = cand
-		}
-	}
-
 	prefix := targetJobID
 	if len(prefix) > 6 {
 		prefix = prefix[:6]
@@ -209,7 +202,7 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 	durSec := math.Round((endSec-startSec)*100) / 100
 
 	var extracted []models.CaptionWord
-	// 1. Extrai direto da coluna JSONB transcript_segments do PostgreSQL (Job)
+	// Extrai direto da coluna JSONB transcript_segments do PostgreSQL (Job)
 	if job, ok := s.Jobs[targetJobID]; ok && job.Transcript != nil && len(job.Transcript.Words) > 0 {
 		for _, w := range job.Transcript.Words {
 			if w.End > startSec+0.05 && w.Start < endSec-0.05 {
@@ -221,39 +214,6 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 					End:     we,
 					Speaker: w.Speaker,
 				})
-			}
-		}
-	}
-	// 2. Fallback para arquivo de transcrição em cache caso seja um job antigo
-	if len(extracted) == 0 && srcVideoPath != "" {
-		base := filepath.Base(srcVideoPath)
-		stem := strings.TrimSuffix(base, filepath.Ext(base))
-		for _, cand := range []string{
-			filepath.Join(s.CacheDir, stem+"_audio_transcript.json"),
-			filepath.Join(s.CacheDir, stem+"_transcript.json"),
-			filepath.Join(s.CacheDir, "cached_02a8a3f9a88c0682_audio_transcript.json"),
-		} {
-			if raw, err := os.ReadFile(cand); err == nil {
-				var tData struct {
-					Words []models.CaptionWord `json:"words"`
-				}
-				if err := json.Unmarshal(raw, &tData); err == nil {
-					for _, w := range tData.Words {
-						if w.End > startSec+0.05 && w.Start < endSec-0.05 {
-							ws := math.Round(math.Max(0.0, w.Start-startSec)*1000) / 1000
-							we := math.Round(math.Max(ws+0.08, w.End-startSec)*1000) / 1000
-							extracted = append(extracted, models.CaptionWord{
-								Text:    w.Text,
-								Start:   ws,
-								End:     we,
-								Speaker: w.Speaker,
-							})
-						}
-					}
-					if len(extracted) > 0 {
-						break
-					}
-				}
 			}
 		}
 	}
@@ -303,10 +263,6 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 		Tracking: models.TrackingData{Facecam: nil},
 		Captions: extracted,
 		Effects:  []models.VisualEffectItem{},
-	}
-
-	if srcVideoPath == "" {
-		srcVideoPath = filepath.Join(s.MediaDir, "cached_02a8a3f9a88c0682.mp4")
 	}
 
 	rec := ClipRecord{
@@ -578,30 +534,17 @@ func (s *Store) ClearDownloadCache() (int, float64) {
 		}
 	}
 
-	protected := map[string]bool{
-		"jobs_db.json":         true,
-		"clips_db.json":        true,
-		"assets_db.json":       true,
-		"downloads_cache.json": true,
-	}
 	if cacheFiles, err := os.ReadDir(s.CacheDir); err == nil {
 		for _, f := range cacheFiles {
-			name := f.Name()
-			if f.IsDir() || protected[name] {
+			if f.IsDir() {
 				continue
 			}
-			if strings.HasSuffix(name, ".wav") ||
-				strings.HasSuffix(name, "_transcript.json") ||
-				strings.HasSuffix(name, "_audio_energy.json") ||
-				strings.HasSuffix(name, "_tracking.json") ||
-				strings.HasSuffix(name, "_motion.json") {
-				full := filepath.Join(s.CacheDir, name)
-				if info, err := f.Info(); err == nil {
-					freedBytes += info.Size()
-				}
-				if os.Remove(full) == nil {
-					clearedCount++
-				}
+			full := filepath.Join(s.CacheDir, f.Name())
+			if info, err := f.Info(); err == nil {
+				freedBytes += info.Size()
+			}
+			if os.Remove(full) == nil {
+				clearedCount++
 			}
 		}
 	}

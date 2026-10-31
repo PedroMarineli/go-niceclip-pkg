@@ -106,7 +106,6 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 		filepath.Join(mediaDir, "user_assets", "sounds"),
 		filepath.Join(mediaDir, "overlays"),
 		cacheDir,
-		"/host_videos",
 	}
 	if envExtra := os.Getenv("EXTRA_MEDIA_DIRS"); envExtra != "" {
 		for _, d := range strings.Split(envExtra, ",") {
@@ -154,26 +153,9 @@ func FindMediaFile(filename string, dataDir string, extraPaths []string) string 
 				}
 				return p
 			}
-			for _, dir := range []string{mediaDir, "/host_videos"} {
-				cand := filepath.Join(dir, CleanBaseName(p))
-				if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-					return cand
-				}
-			}
-		}
-	}
-
-	// 3. Fallback dinâmico: caso um vídeo legado cached_*.mp4 tenha sido limpo do cache,
-	// seleciona dinamicamente o primeiro vídeo disponível em mediaDir ou /host_videos.
-	if strings.HasPrefix(cleanTarget, "cached_") || strings.HasSuffix(cleanTarget, ".mp4") || strings.HasSuffix(cleanTarget, ".mov") {
-		for _, dir := range []string{mediaDir, "/host_videos"} {
-			if entries, err := os.ReadDir(dir); err == nil {
-				for _, e := range entries {
-					low := strings.ToLower(e.Name())
-					if !e.IsDir() && (strings.HasSuffix(low, ".mp4") || strings.HasSuffix(low, ".mov") || strings.HasSuffix(low, ".mkv") || strings.HasSuffix(low, ".webm")) {
-						return filepath.Join(dir, e.Name())
-					}
-				}
+			cand := filepath.Join(mediaDir, CleanBaseName(p))
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand
 			}
 		}
 	}

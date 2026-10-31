@@ -1,7 +1,6 @@
 // Package store implementa a camada de persistência estrita em PostgreSQL (postgres:16-alpine)
-// da NiceClip v4.0, com migração automática inicial dos bancos legados da v3 (jobs_db.json,
-// clips_db.json, assets_db.json, downloads_cache.json e config.json) e colunas JSONB para os
-// artefatos intermediários do pipeline (transcript_segments, audio_energy_map, visual_motion_map, facecam_box).
+// da NiceClip v4.0, incluindo colunas JSONB para os artefatos do pipeline
+// (transcript_segments, audio_energy_map, visual_motion_map, facecam_box).
 package store
 
 import (
@@ -29,23 +28,19 @@ type ClipRecord struct {
 }
 
 type Store struct {
-	mu          sync.RWMutex
-	pgClient    *pg.Client
-	DataDir     string
-	MediaDir    string
-	CacheDir    string
-	ExportsDir  string
-	AssetsDir   string
-	ImagesDir   string
-	SoundsDir   string
-	ConfigFile  string
-	JobsFile    string
-	ClipsFile   string
-	AssetsFile  string
-	Jobs        map[string]*models.JobEntry
-	Clips       map[string]*ClipRecord
-	Assets      map[string]models.UserAsset
-	Config      models.SystemConfig
+	mu         sync.RWMutex
+	pgClient   *pg.Client
+	DataDir    string
+	MediaDir   string
+	CacheDir   string
+	ExportsDir string
+	AssetsDir  string
+	ImagesDir  string
+	SoundsDir  string
+	Jobs       map[string]*models.JobEntry
+	Clips      map[string]*ClipRecord
+	Assets     map[string]models.UserAsset
+	Config     models.SystemConfig
 }
 
 func ResolveDataDir() string {
@@ -100,10 +95,6 @@ func NewStore(dataDir string) *Store {
 		AssetsDir:  assetsDir,
 		ImagesDir:  imagesDir,
 		SoundsDir:  soundsDir,
-		ConfigFile: filepath.Join(dataDir, "config.json"),
-		JobsFile:   filepath.Join(cacheDir, "jobs_db.json"),
-		ClipsFile:  filepath.Join(cacheDir, "clips_db.json"),
-		AssetsFile: filepath.Join(cacheDir, "assets_db.json"),
 		Jobs:       make(map[string]*models.JobEntry),
 		Clips:      make(map[string]*ClipRecord),
 		Assets:     make(map[string]models.UserAsset),
@@ -192,169 +183,13 @@ CREATE TABLE IF NOT EXISTS downloads_cache (
 	return s.pgClient.Exec(ddl)
 }
 
-// LoadFromDisk sincroniza o estado a partir do PostgreSQL; caso o PostgreSQL esteja vazio
-// no primeiro boot, importa automaticamente todos os dados legados da v3 em DataDir.
+// LoadFromDisk sincroniza o estado em memória exclusivamente a partir do PostgreSQL (sem legado v3).
 func (s *Store) LoadFromDisk() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	jobsCount := s.countTableLocked("jobs")
-	clipsCount := s.countTableLocked("clips")
-
-	if jobsCount == 0 && clipsCount == 0 {
-		log.Printf("[store] Tabelas PostgreSQL vazias — iniciando auto-importação dos dados da v3 em %s...", s.DataDir)
-		s.importV3FilesToPostgresLocked()
-	}
-
 	s.reloadFromPostgresLocked()
 	log.Printf("[store] Estado PostgreSQL sincronizado: %d jobs, %d clips, %d assets", len(s.Jobs), len(s.Clips), len(s.Assets))
-}
-
-func (s *Store) countTableLocked(table string) int {
-	rows, err := s.pgClient.Query(fmt.Sprintf("SELECT COUNT(*) AS cnt FROM %s;", table))
-	if err != nil || len(rows) == 0 {
-		return 0
-	}
-	n, _ := strconv.Atoi(rows[0]["cnt"])
-	return n
-}
-
-func (s *Store) importV3FilesToPostgresLocked() {
-	// 1. SystemConfig
-	if raw, err := os.ReadFile(s.ConfigFile); err == nil {
-		var cfg models.SystemConfig
-		if err := json.Unmarshal(raw, &cfg); err == nil {
-			s.Config = cfg
-		}
-	}
-	s.upsertConfigPostgresLocked(s.Config)
-
-	// 2. Assets
-	if raw, err := os.ReadFile(s.AssetsFile); err == nil {
-		var rawMap map[string]models.UserAsset
-		if err := json.Unmarshal(raw, &rawMap); err == nil {
-			for k, v := range rawMap {
-				s.Assets[k] = v
-			}
-		}
-	}
-	s.scanUserAssetsLocked(s.ImagesDir, "image")
-	s.scanUserAssetsLocked(s.SoundsDir, "sound")
-	for _, a := range s.Assets {
-		s.upsertAssetPostgresLocked(a)
-	}
-
-	// 3. Clips
-	if raw, err := os.ReadFile(s.ClipsFile); err == nil {
-		var rawClips map[string]ClipRecord
-		if err := json.Unmarshal(raw, &rawClips); err == nil {
-			for k, v := range rawClips {
-				rec := v
-				if rec.ClipData.ClipID == "" {
-					rec.ClipData.ClipID = k
-				}
-				if rec.ClipData.RawVideoURL == "" || strings.Contains(rec.ClipData.RawVideoURL, `\`) {
-					base := media.CleanBaseName(rec.SrcVideoPath)
-					if base == "" || base == "." {
-						base = "video.mp4"
-					}
-					rec.ClipData.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", base)
-				}
-				s.Clips[k] = &rec
-				s.upsertClipPostgresLocked(rec)
-			}
-		}
-	}
-
-	// 4. Jobs
-	if raw, err := os.ReadFile(s.JobsFile); err == nil {
-		var rawJobs map[string]models.JobEntry
-		if err := json.Unmarshal(raw, &rawJobs); err == nil {
-			for k, v := range rawJobs {
-				jobCopy := v
-				if jobCopy.JobID == "" {
-					jobCopy.JobID = k
-				}
-				videoName := media.CleanBaseName(jobCopy.VideoPath)
-				if videoName == "" || videoName == "." {
-					if jobCopy.RawVideoURL != "" {
-						videoName = media.CleanBaseName(jobCopy.RawVideoURL)
-					} else {
-						videoName = "video.mp4"
-					}
-				}
-				if jobCopy.VideoPath == "" {
-					jobCopy.VideoPath = filepath.Join(s.MediaDir, videoName)
-				}
-				if jobCopy.RawVideoURL == "" || strings.Contains(jobCopy.RawVideoURL, `\`) {
-					jobCopy.RawVideoURL = fmt.Sprintf("http://localhost:8000/media/%s", videoName)
-				}
-				for idx := range jobCopy.Clips {
-					if jobCopy.Clips[idx].RawVideoURL == "" || strings.Contains(jobCopy.Clips[idx].RawVideoURL, `\`) {
-						jobCopy.Clips[idx].RawVideoURL = jobCopy.RawVideoURL
-					}
-				}
-				if jobCopy.Clips == nil {
-					jobCopy.Clips = []models.ClipData{}
-				}
-				// Tenta carregar transcrição/energia existentes em cache do disco para enriquecer o JSONB no Postgres
-				stem := strings.TrimSuffix(videoName, filepath.Ext(videoName))
-				s.enrichJobArtifactsFromCacheLocked(&jobCopy, stem)
-
-				s.Jobs[k] = &jobCopy
-				s.upsertJobPostgresLocked(jobCopy)
-			}
-		}
-	}
-
-	// 5. Downloads Cache
-	dlCacheFile := filepath.Join(s.CacheDir, "downloads_cache.json")
-	if raw, err := os.ReadFile(dlCacheFile); err == nil {
-		var data map[string]map[string]interface{}
-		if err := json.Unmarshal(raw, &data); err == nil {
-			for key, entry := range data {
-				fp, _ := entry["file_path"].(string)
-				var sizeBytes int64
-				if b, ok := entry["file_size_bytes"].(float64); ok {
-					sizeBytes = int64(b)
-				}
-				sql := fmt.Sprintf(`
-INSERT INTO downloads_cache (cache_key, file_path, file_size_bytes, entry_json, created_at)
-VALUES (%s, %s, %d, %s, %f)
-ON CONFLICT (cache_key) DO UPDATE SET
-	file_path = EXCLUDED.file_path,
-	file_size_bytes = EXCLUDED.file_size_bytes,
-	entry_json = EXCLUDED.entry_json;`,
-					pg.QuoteLiteral(key),
-					pg.QuoteLiteral(fp),
-					sizeBytes,
-					pg.QuoteJSONB(entry),
-					float64(time.Now().Unix()),
-				)
-				_ = s.pgClient.Exec(sql)
-			}
-		}
-	}
-
-	log.Printf("[store] Migração v3 -> PostgreSQL concluída: %d jobs, %d clips, %d assets importados!", len(s.Jobs), len(s.Clips), len(s.Assets))
-}
-
-func (s *Store) enrichJobArtifactsFromCacheLocked(job *models.JobEntry, stem string) {
-	if stem == "" {
-		return
-	}
-	for _, cand := range []string{
-		filepath.Join(s.CacheDir, stem+"_audio_transcript.json"),
-		filepath.Join(s.CacheDir, stem+"_transcript.json"),
-	} {
-		if raw, err := os.ReadFile(cand); err == nil {
-			var tp models.TranscriptPayload
-			if json.Unmarshal(raw, &tp) == nil && (len(tp.Words) > 0 || len(tp.Segments) > 0) {
-				job.Transcript = &tp
-				break
-			}
-		}
-	}
 }
 
 func (s *Store) reloadFromPostgresLocked() {
