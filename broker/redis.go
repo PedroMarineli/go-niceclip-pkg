@@ -26,7 +26,13 @@ const (
 	QueueRender          = "niceclip:queue:render"
 	ChannelEvents        = "niceclip:events"
 	ChannelRenderResults = "niceclip:render:results"
+	ChannelCancel        = "niceclip:jobs:cancel"
 )
+
+type CancelControlEvent struct {
+	JobID  string `json:"job_id"`
+	Action string `json:"action"` // "cancel" | "stop_live"
+}
 
 type QueueMessage struct {
 	JobID   string                 `json:"job_id"`
@@ -34,10 +40,11 @@ type QueueMessage struct {
 }
 
 type Broker struct {
-	redisAddr string
-	mu        sync.Mutex
-	localQ    map[string]chan string
-	localSubs []chan models.JobProgressEvent
+	redisAddr   string
+	mu          sync.Mutex
+	localQ      map[string]chan string
+	localSubs   []chan models.JobProgressEvent
+	stoppedJobs map[string]bool
 }
 
 func NewBroker(redisAddr string) *Broker {
@@ -54,8 +61,9 @@ func NewBroker(redisAddr string) *Broker {
 		}
 	}
 	return &Broker{
-		redisAddr: redisAddr,
-		localQ:    make(map[string]chan string),
+		redisAddr:   redisAddr,
+		localQ:      make(map[string]chan string),
+		stoppedJobs: make(map[string]bool),
 	}
 }
 
@@ -306,6 +314,98 @@ func (b *Broker) WaitRenderResult(renderID string, timeoutSec int) (*models.Rend
 		return nil, err
 	}
 	return &ev, nil
+}
+
+func (b *Broker) PublishCancel(jobID string, action string) {
+	if action == "" {
+		action = "cancel"
+	}
+	b.SetLiveStopFlag(jobID, action)
+	ev := CancelControlEvent{JobID: jobID, Action: action}
+	payload, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	if b.IsRedisAvailable() {
+		conn, err := net.DialTimeout("tcp", b.redisAddr, 1500*time.Millisecond)
+		if err == nil {
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+			_ = writeRESPCommand(conn, "PUBLISH", ChannelCancel, string(payload))
+		}
+	}
+}
+
+func (b *Broker) SubscribeCancel(handler func(jobID, action string)) {
+	if b.redisAddr == "" {
+		return
+	}
+	go func() {
+		for {
+			conn, err := net.DialTimeout("tcp", b.redisAddr, 3*time.Second)
+			if err != nil {
+				time.Sleep(3 * time.Second)
+				continue
+			}
+			if err := writeRESPCommand(conn, "SUBSCRIBE", ChannelCancel); err != nil {
+				conn.Close()
+				time.Sleep(3 * time.Second)
+				continue
+			}
+			r := bufio.NewReader(conn)
+			for {
+				arr, err := readRESPArray(r)
+				if err != nil {
+					conn.Close()
+					break
+				}
+				if len(arr) == 3 && arr[0] == "message" {
+					var ev CancelControlEvent
+					if err := json.Unmarshal([]byte(arr[2]), &ev); err == nil && ev.JobID != "" {
+						handler(ev.JobID, ev.Action)
+					}
+				}
+			}
+			time.Sleep(2 * time.Second)
+		}
+	}()
+}
+
+func (b *Broker) SetLiveStopFlag(jobID, action string) {
+	b.mu.Lock()
+	b.stoppedJobs[jobID] = true
+	b.mu.Unlock()
+	if b.IsRedisAvailable() {
+		conn, err := net.DialTimeout("tcp", b.redisAddr, 1500*time.Millisecond)
+		if err == nil {
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+			_ = writeRESPCommand(conn, "SET", "niceclip:live:stop:"+jobID, action, "EX", "3600")
+		}
+	}
+}
+
+func (b *Broker) GetLiveStopAction(jobID string) string {
+	b.mu.Lock()
+	stopped := b.stoppedJobs[jobID]
+	b.mu.Unlock()
+	if b.IsRedisAvailable() {
+		conn, err := net.DialTimeout("tcp", b.redisAddr, 1500*time.Millisecond)
+		if err == nil {
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(1500 * time.Millisecond))
+			if err := writeRESPCommand(conn, "GET", "niceclip:live:stop:"+jobID); err == nil {
+				r := bufio.NewReader(conn)
+				if val, err := readRESPValue(r); err == nil && val != "" {
+					return val
+				}
+			}
+		}
+	}
+	if stopped {
+		return "cancel"
+	}
+	return ""
 }
 
 // Helpers RESP (Redis Serialization Protocol)

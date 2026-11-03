@@ -249,6 +249,18 @@ func StreamVideoFile(w http.ResponseWriter, r *http.Request, filePath string) {
 			end = fileSize - 1
 		}
 
+		// Capped chunk size para requisições de Range abertas (sem byte final, ex: bytes=123456-).
+		// Em vídeos longos de lives (1h+ / 2GB+), entregar o arquivo inteiro até o final satura os 6
+		// sockets HTTP/1.1 do navegador Chrome e congela a troca de clipes com "Buscando trecho...".
+		// Retornar fatias de 8MB permite streaming suave e cancelamento instantâneo ao trocar de corte.
+		const maxChunkSize int64 = 8 * 1024 * 1024 // 8 MB
+		if matches[2] == "" && (end-start+1) > maxChunkSize {
+			end = start + maxChunkSize - 1
+			if end >= fileSize {
+				end = fileSize - 1
+			}
+		}
+
 		contentLength := (end - start) + 1
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, fileSize))
 		w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))

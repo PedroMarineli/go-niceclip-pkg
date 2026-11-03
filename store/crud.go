@@ -219,11 +219,7 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 	}
 
 	if len(extracted) == 0 {
-		extracted = []models.CaptionWord{
-			{Text: "NOVO", Start: 0.5, End: 1.0, Speaker: "SPEAKER_00"},
-			{Text: "CORTE", Start: 1.0, End: 1.8, Speaker: "SPEAKER_00"},
-			{Text: "CRIADO!", Start: 1.8, End: 2.8, Speaker: "SPEAKER_00"},
-		}
+		extracted = []models.CaptionWord{}
 	}
 
 	desc := req.Description
@@ -259,6 +255,12 @@ func (s *Store) CreateManualClip(targetJobID string, req models.ClipCreateReques
 			Title:       req.Title,
 			Description: desc,
 			Hashtags:    tags,
+		},
+		Explanation: models.ViralExplanation{
+			AcousticEnergyPercent: 75.0,
+			VisualMotionPercent:   50.0,
+			SpeechTriggers:        []string{},
+			ExplanationSummary:    "Corte manual criado pelo editor.",
 		},
 		Tracking: models.TrackingData{Facecam: nil},
 		Captions: extracted,
@@ -331,11 +333,17 @@ func (s *Store) UpdateClip(clipID string, req models.ClipUpdateRequest) (*models
 		c.EndSec = *req.EndSec
 		c.DurationSec = math.Round(math.Max(1.0, c.EndSec-c.StartSec)*100) / 100
 	}
+	if req.Tracking != nil {
+		c.Tracking = *req.Tracking
+	}
 	if req.Captions != nil {
 		c.Captions = *req.Captions
 	}
 	if req.Effects != nil {
 		c.Effects = *req.Effects
+	}
+	if req.AudioOffsetSec != nil {
+		c.AudioOffsetSec = *req.AudioOffsetSec
 	}
 
 	s.upsertClipPostgresLocked(*rec)
@@ -356,6 +364,134 @@ func (s *Store) UpdateClip(clipID string, req models.ClipUpdateRequest) (*models
 
 	copyClip := *c
 	return &copyClip, true
+}
+
+func (s *Store) UpdateLiveFacecam(jobID string, box models.FacecamBox) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	updatedCount := 0
+	boxCopy := box
+
+	if job, ok := s.Jobs[jobID]; ok {
+		job.FacecamBox = &boxCopy
+		for i := range job.Clips {
+			b := boxCopy
+			job.Clips[i].Tracking.Facecam = &b
+			job.Clips[i].Tracking.FacecamBox = &b
+			job.Clips[i].Tracking.HasFacecam = true
+			job.Clips[i].Tracking.LayoutType = "split_gameplay_facecam"
+		}
+		job.UpdatedAt = float64(time.Now().Unix())
+		s.upsertJobPostgresLocked(*job)
+	}
+
+	for _, rec := range s.Clips {
+		cJob := rec.JobID
+		if cJob == "" {
+			cJob = rec.ClipData.JobID
+		}
+		if cJob == jobID {
+			b := boxCopy
+			rec.ClipData.Tracking.Facecam = &b
+			rec.ClipData.Tracking.FacecamBox = &b
+			rec.ClipData.Tracking.HasFacecam = true
+			rec.ClipData.Tracking.LayoutType = "split_gameplay_facecam"
+			s.upsertClipPostgresLocked(*rec)
+			updatedCount++
+		}
+	}
+
+	return updatedCount
+}
+
+func (s *Store) AppendLiveClips(jobID, liveTitle, videoPath, rawVideoURL string, newClips []models.ClipData, facecam *models.FacecamBox) []models.ClipData {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.reloadFromPostgresLocked()
+	job, exists := s.Jobs[jobID]
+	now := float64(time.Now().Unix())
+	if !exists {
+		job = &models.JobEntry{
+			JobID:       jobID,
+			Status:      models.StatusDownloading,
+			Progress:    50.0,
+			VideoTitle:  liveTitle,
+			VideoPath:   videoPath,
+			RawVideoURL: rawVideoURL,
+			Clips:       []models.ClipData{},
+			CreatedAt:   now,
+			UpdatedAt:   now,
+		}
+		s.Jobs[jobID] = job
+	}
+
+	if liveTitle != "" {
+		job.VideoTitle = liveTitle
+	}
+	if videoPath != "" && job.VideoPath == "" {
+		job.VideoPath = videoPath
+	}
+	if rawVideoURL != "" && job.RawVideoURL == "" {
+		job.RawVideoURL = rawVideoURL
+	}
+	if facecam != nil && job.FacecamBox == nil {
+		fb := *facecam
+		job.FacecamBox = &fb
+	}
+
+	existingCount := 0
+	for _, rec := range s.Clips {
+		if rec != nil && rec.JobID == jobID {
+			existingCount++
+		}
+	}
+	prefix := jobID
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+
+	for i := range newClips {
+		clip := newClips[i]
+		clip.ClipID = fmt.Sprintf("clip_%s_%03d", prefix, existingCount+i+1)
+		clip.JobID = jobID
+		if job.VideoTitle != "" {
+			clip.LiveTitle = job.VideoTitle
+		}
+		job.Clips = append(job.Clips, clip)
+		rec := ClipRecord{
+			ClipData:     clip,
+			JobID:        jobID,
+			SrcVideoPath: videoPath,
+		}
+		s.Clips[clip.ClipID] = &rec
+		s.upsertClipPostgresLocked(rec)
+	}
+
+	job.UpdatedAt = now
+	s.upsertJobPostgresLocked(*job)
+	return job.Clips
+}
+
+func (s *Store) ConsolidateLiveMasterVideo(jobID, finalVideoPath, finalRawVideoURL string, totalDuration float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.reloadFromPostgresLocked()
+	now := float64(time.Now().Unix())
+
+	if job, ok := s.Jobs[jobID]; ok {
+		job.VideoPath = finalVideoPath
+		job.RawVideoURL = finalRawVideoURL
+		job.VideoDuration = &totalDuration
+		job.Status = models.StatusCompleted
+		job.Progress = 100.0
+		job.Stage = "Live Consolidada"
+		job.Message = fmt.Sprintf("Transmissão unificada em MP4 único (%.0fs) com %d cortes sincronizados!", totalDuration, len(job.Clips))
+		job.UpdatedAt = now
+		s.upsertJobPostgresLocked(*job)
+	}
 }
 
 func (s *Store) DeleteClip(clipID string) bool {

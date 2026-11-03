@@ -542,8 +542,17 @@ func (s *Store) SaveConfig(cfg models.SystemConfig) error {
 }
 
 func (s *Store) GetConfig() models.SystemConfig {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pgClient != nil {
+		if rows, err := s.pgClient.Query("SELECT config_json FROM system_config WHERE id = 1;"); err == nil && len(rows) > 0 {
+			var cfg models.SystemConfig
+			if json.Unmarshal([]byte(rows[0]["config_json"]), &cfg) == nil {
+				s.Config = cfg
+				s.applyConfigEnvLocked()
+			}
+		}
+	}
 	return s.Config
 }
 

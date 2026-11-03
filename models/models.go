@@ -4,7 +4,9 @@ package models
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
+	"strings"
 	"time"
 )
 
@@ -144,16 +146,91 @@ func (f FacecamBox) IntHeight() int { return int(math.Round(f.Height)) }
 
 // TrackingData armazena informações de rastreamento de câmera.
 type TrackingData struct {
-	Facecam *FacecamBox `json:"facecam,omitempty"`
+	HasFacecam bool        `json:"has_facecam"`
+	LayoutType string      `json:"layout_type,omitempty"`
+	Facecam    *FacecamBox `json:"facecam,omitempty"`
+	FacecamBox *FacecamBox `json:"facecam_box,omitempty"`
 }
 
-// ClipMetadata armazena título, descrição, hashtags e justificativa de IA.
+func (t *TrackingData) UnmarshalJSON(data []byte) error {
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	t.HasFacecam, _ = getBool(raw, "has_facecam", "hasFacecam")
+	t.LayoutType, _ = getStr(raw, "layout_type", "layoutType")
+	for _, key := range []string{"facecam_box", "facecamBox", "facecam"} {
+		if fcRaw, ok := raw[key]; ok && fcRaw != nil {
+			b, err := json.Marshal(fcRaw)
+			if err == nil {
+				var box FacecamBox
+				if json.Unmarshal(b, &box) == nil && box.Width > 0 && box.Height > 0 {
+					t.Facecam = &box
+					t.FacecamBox = &box
+					if _, explicit := raw["has_facecam"]; !explicit {
+						t.HasFacecam = true
+					}
+					break
+				}
+			}
+		}
+	}
+	if !t.HasFacecam && (raw["has_facecam"] != nil || raw["hasFacecam"] != nil) {
+		t.Facecam = nil
+		t.FacecamBox = nil
+	}
+	if t.LayoutType == "" {
+		if t.HasFacecam {
+			t.LayoutType = "split_gameplay_facecam"
+		} else {
+			t.LayoutType = "standard"
+		}
+	}
+	return nil
+}
+
+// ClipMetadata armazena título, descrição, hashtags e categoria.
 type ClipMetadata struct {
 	Title       string   `json:"title"`
 	Description string   `json:"description"`
 	Hashtags    []string `json:"hashtags"`
 	Category    string   `json:"category,omitempty"`
-	Reasoning   string   `json:"reasoning,omitempty"`
+	Reasoning   string   `json:"reasoning,omitempty"` // Deprecated: utilize ClipData.Explanation
+}
+
+// ViralExplanation detalha as métricas multimodais transparentes que justificam a seleção do corte.
+type ViralExplanation struct {
+	AcousticEnergyPercent float64  `json:"acousticEnergyPercent"`
+	VisualMotionPercent   float64  `json:"visualMotionPercent"`
+	SpeechTriggers        []string `json:"speechTriggers"`
+	ExplanationSummary    string   `json:"explanationSummary"`
+}
+
+func (v *ViralExplanation) UnmarshalJSON(data []byte) error {
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	v.AcousticEnergyPercent, _ = getFloat(raw, "acousticEnergyPercent", "acoustic_energy_percent")
+	v.VisualMotionPercent, _ = getFloat(raw, "visualMotionPercent", "visual_motion_percent")
+	v.ExplanationSummary, _ = getStr(raw, "explanationSummary", "explanation_summary")
+
+	rawTriggers := firstRaw(raw, "speechTriggers", "speech_triggers")
+	if rawTriggers != nil {
+		if arr, ok := rawTriggers.([]interface{}); ok {
+			triggers := make([]string, 0, len(arr))
+			for _, item := range arr {
+				if s, ok := item.(string); ok {
+					triggers = append(triggers, s)
+				}
+			}
+			v.SpeechTriggers = triggers
+		}
+	}
+	if v.SpeechTriggers == nil {
+		v.SpeechTriggers = []string{}
+	}
+	return nil
 }
 
 // VisualEffectItem define um efeito visual ou sonoro na timeline do clipe.
@@ -232,20 +309,22 @@ func (e *VisualEffectItem) UnmarshalJSON(data []byte) error {
 
 // ClipData representa o contrato completo de um corte viral.
 type ClipData struct {
-	ClipID      string             `json:"clipId"`
-	JobID       string             `json:"jobId,omitempty"`
-	LiveTitle   string             `json:"liveTitle,omitempty"`
-	CreatedAt   float64            `json:"createdAt,omitempty"`
-	Tier        string             `json:"tier"`
-	ViralScore  float64            `json:"viralScore"`
-	StartSec    float64            `json:"startSec"`
-	EndSec      float64            `json:"endSec"`
-	DurationSec float64            `json:"durationSec"`
-	RawVideoURL string             `json:"rawVideoUrl"`
-	Metadata    ClipMetadata       `json:"metadata"`
-	Tracking    TrackingData       `json:"tracking"`
-	Captions    []CaptionWord      `json:"captions"`
-	Effects     []VisualEffectItem `json:"effects"`
+	ClipID         string             `json:"clipId"`
+	JobID          string             `json:"jobId,omitempty"`
+	LiveTitle      string             `json:"liveTitle,omitempty"`
+	CreatedAt      float64            `json:"createdAt,omitempty"`
+	Tier           string             `json:"tier"`
+	ViralScore     float64            `json:"viralScore"`
+	StartSec       float64            `json:"startSec"`
+	EndSec         float64            `json:"endSec"`
+	DurationSec    float64            `json:"durationSec"`
+	AudioOffsetSec float64            `json:"audioOffsetSec,omitempty"`
+	RawVideoURL    string             `json:"rawVideoUrl"`
+	Metadata       ClipMetadata       `json:"metadata"`
+	Explanation    ViralExplanation   `json:"explanation"`
+	Tracking       TrackingData       `json:"tracking"`
+	Captions       []CaptionWord      `json:"captions"`
+	Effects        []VisualEffectItem `json:"effects"`
 }
 
 func (c *ClipData) UnmarshalJSON(data []byte) error {
@@ -268,6 +347,7 @@ func (c *ClipData) UnmarshalJSON(data []byte) error {
 	if c.DurationSec <= 0 && c.EndSec > c.StartSec {
 		c.DurationSec = math.Round((c.EndSec-c.StartSec)*100) / 100
 	}
+	c.AudioOffsetSec, _ = getFloat(raw, "audioOffsetSec", "audio_offset_sec")
 	c.RawVideoURL, _ = getStr(raw, "rawVideoUrl", "raw_video_url")
 
 	if mRaw, ok := raw["metadata"]; ok {
@@ -276,6 +356,13 @@ func (c *ClipData) UnmarshalJSON(data []byte) error {
 	}
 	if c.Metadata.Hashtags == nil {
 		c.Metadata.Hashtags = []string{"#shorts", "#gaming", "#viral"}
+	}
+	if expRaw := firstRaw(raw, "explanation", "viral_explanation", "viralExplanation"); expRaw != nil {
+		b, _ := json.Marshal(expRaw)
+		_ = json.Unmarshal(b, &c.Explanation)
+	}
+	if c.Explanation.SpeechTriggers == nil {
+		c.Explanation.SpeechTriggers = []string{}
 	}
 	if tRaw, ok := raw["tracking"]; ok {
 		b, _ := json.Marshal(tRaw)
@@ -310,6 +397,8 @@ type JobProcessRequest struct {
 	GenerateCopywriting bool     `json:"generate_copywriting"`
 	AlignWords          bool     `json:"align_words"`
 	Mode                string   `json:"mode,omitempty"`
+	IsLiveStream        bool     `json:"is_live_stream,omitempty"`
+	LiveChunkSec        int      `json:"live_chunk_sec,omitempty"`
 }
 
 func (r *JobProcessRequest) UnmarshalJSON(data []byte) error {
@@ -343,6 +432,12 @@ func (r *JobProcessRequest) UnmarshalJSON(data []byte) error {
 	r.Mode, _ = getStr(raw, "mode")
 	if r.Mode == "" {
 		r.Mode = "clips"
+	}
+	if il, ok := getBool(raw, "is_live_stream", "isLiveStream"); ok {
+		r.IsLiveStream = il
+	}
+	if lc, ok := getInt(raw, "live_chunk_sec", "liveChunkSec"); ok && lc >= 30 {
+		r.LiveChunkSec = lc
 	}
 	return nil
 }
@@ -454,15 +549,17 @@ func (r *ClipCreateRequest) UnmarshalJSON(data []byte) error {
 
 // ClipUpdateRequest representa o payload de PATCH /api/clips/{clip_id}.
 type ClipUpdateRequest struct {
-	Title       *string            `json:"title,omitempty"`
-	Description *string            `json:"description,omitempty"`
-	Hashtags    []string           `json:"hashtags,omitempty"`
-	Tier        *string            `json:"tier,omitempty"`
-	ViralScore  *float64           `json:"viralScore,omitempty"`
-	StartSec    *float64           `json:"startSec,omitempty"`
-	EndSec      *float64           `json:"endSec,omitempty"`
-	Captions    *[]CaptionWord     `json:"captions,omitempty"`
+	Title       *string             `json:"title,omitempty"`
+	Description *string             `json:"description,omitempty"`
+	Hashtags    []string            `json:"hashtags,omitempty"`
+	Tier        *string             `json:"tier,omitempty"`
+	ViralScore  *float64            `json:"viralScore,omitempty"`
+	StartSec    *float64            `json:"startSec,omitempty"`
+	EndSec      *float64            `json:"endSec,omitempty"`
+	Tracking    *TrackingData       `json:"tracking,omitempty"`
+	Captions    *[]CaptionWord      `json:"captions,omitempty"`
 	Effects     *[]VisualEffectItem `json:"effects,omitempty"`
+	AudioOffsetSec *float64         `json:"audioOffsetSec,omitempty"`
 }
 
 func (r *ClipUpdateRequest) UnmarshalJSON(data []byte) error {
@@ -486,6 +583,13 @@ func (r *ClipUpdateRequest) UnmarshalJSON(data []byte) error {
 	r.ViralScore = getFloatPtr(raw, "viralScore", "viral_score")
 	r.StartSec = getFloatPtr(raw, "startSec", "start_sec")
 	r.EndSec = getFloatPtr(raw, "endSec", "end_sec")
+	if tRaw, ok := raw["tracking"]; ok && tRaw != nil {
+		var td TrackingData
+		b, _ := json.Marshal(tRaw)
+		if err := json.Unmarshal(b, &td); err == nil {
+			r.Tracking = &td
+		}
+	}
 	if capRaw, ok := raw["captions"]; ok && capRaw != nil {
 		var caps []CaptionWord
 		b, _ := json.Marshal(capRaw)
@@ -500,6 +604,7 @@ func (r *ClipUpdateRequest) UnmarshalJSON(data []byte) error {
 			r.Effects = &effs
 		}
 	}
+	r.AudioOffsetSec = getFloatPtr(raw, "audioOffsetSec", "audio_offset_sec")
 	return nil
 }
 
@@ -523,6 +628,7 @@ type RenderRequest struct {
 	Effects        []VisualEffectItem  `json:"effects,omitempty"`
 	UseBlurBg      *bool               `json:"useBlurBg,omitempty"`
 	AudioNormalize *bool               `json:"audioNormalize,omitempty"`
+	AudioOffsetSec *float64            `json:"audioOffsetSec,omitempty"`
 	RenderEngine   string              `json:"renderEngine,omitempty"`
 }
 
@@ -568,6 +674,7 @@ func (r *RenderRequest) UnmarshalJSON(data []byte) error {
 	if an, ok := getBool(raw, "audioNormalize", "audio_normalize"); ok {
 		r.AudioNormalize = &an
 	}
+	r.AudioOffsetSec = getFloatPtr(raw, "audioOffsetSec", "audio_offset_sec")
 	r.RenderEngine, _ = getStr(raw, "renderEngine", "render_engine")
 	return nil
 }
@@ -623,10 +730,81 @@ type LLMConfig struct {
 	OllamaURL       string   `json:"ollama_url"`
 	OllamaModel     string   `json:"ollama_model"`
 	GeminiAPIKey    *string  `json:"gemini_api_key,omitempty"`
+	GeminiModel     string   `json:"gemini_model,omitempty"`
 	GroqAPIKey      *string  `json:"groq_api_key,omitempty"`
+	GroqModel       string   `json:"groq_model,omitempty"`
 	OpenAIAPIKey    *string  `json:"openai_api_key,omitempty"`
+	OpenAIModel     string   `json:"openai_model,omitempty"`
 	Temperature     float64  `json:"temperature"`
 	DefaultHashtags []string `json:"default_hashtags"`
+}
+
+func (l *LLMConfig) UnmarshalJSON(data []byte) error {
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	l.Provider, _ = getStr(raw, "provider", "active_provider", "activeProvider")
+	l.OllamaURL, _ = getStr(raw, "ollama_url", "ollamaUrl")
+	if l.OllamaURL == "" {
+		l.OllamaURL = "http://localhost:11434"
+	}
+	l.OllamaModel, _ = getStr(raw, "ollama_model", "ollamaModel")
+	if l.OllamaModel == "" {
+		l.OllamaModel = "qwen2.5:7b"
+	}
+	l.GeminiModel, _ = getStr(raw, "gemini_model", "geminiModel")
+	if l.GeminiModel == "" {
+		l.GeminiModel = "gemini-3.5-flash"
+	}
+	l.GroqModel, _ = getStr(raw, "groq_model", "groqModel")
+	if l.GroqModel == "" {
+		l.GroqModel = "llama-3.3-70b-versatile"
+	}
+	l.OpenAIModel, _ = getStr(raw, "openai_model", "openaiModel")
+	if l.OpenAIModel == "" {
+		l.OpenAIModel = "gpt-4o-mini"
+	}
+	if gk, ok := getStr(raw, "gemini_api_key", "geminiApiKey"); ok && strings.TrimSpace(gk) != "" {
+		s := strings.TrimSpace(gk)
+		l.GeminiAPIKey = &s
+	}
+	if grk, ok := getStr(raw, "groq_api_key", "groqApiKey"); ok && strings.TrimSpace(grk) != "" {
+		s := strings.TrimSpace(grk)
+		l.GroqAPIKey = &s
+	}
+	if oak, ok := getStr(raw, "openai_api_key", "openaiApiKey"); ok && strings.TrimSpace(oak) != "" {
+		s := strings.TrimSpace(oak)
+		l.OpenAIAPIKey = &s
+	}
+	if t, ok := getFloat(raw, "temperature"); ok && t > 0 {
+		l.Temperature = t
+	} else {
+		l.Temperature = 0.3
+	}
+	if hs, ok := raw["default_hashtags"].([]interface{}); ok {
+		for _, item := range hs {
+			if s, ok := item.(string); ok && s != "" {
+				l.DefaultHashtags = append(l.DefaultHashtags, s)
+			}
+		}
+	}
+	if len(l.DefaultHashtags) == 0 {
+		l.DefaultHashtags = []string{"#gaming", "#clutch", "#streamer", "#twitch", "#shorts"}
+	}
+	// Se o usuário preencheu a chave do Gemini/Groq/OpenAI mas deixou o seletor no padrão "ollama", seleciona automaticamente o provedor da chave preenchida
+	if l.Provider == "" || l.Provider == "ollama" {
+		if l.GeminiAPIKey != nil && *l.GeminiAPIKey != "" {
+			l.Provider = "gemini"
+		} else if l.GroqAPIKey != nil && *l.GroqAPIKey != "" {
+			l.Provider = "groq"
+		} else if l.OpenAIAPIKey != nil && *l.OpenAIAPIKey != "" {
+			l.Provider = "openai"
+		} else if l.Provider == "" {
+			l.Provider = "ollama"
+		}
+	}
+	return nil
 }
 
 type WhisperConfig struct {
@@ -671,30 +849,80 @@ type StudioDefaultsConfig struct {
 	PreferredEncoder              string `json:"preferred_encoder"`
 }
 
+type IngestConfig struct {
+	MaxResolution        string `json:"max_resolution"`
+	ConcurrentFragments  int    `json:"concurrent_fragments"`
+	LiveChunkDurationSec int    `json:"live_chunk_duration_sec"`
+	FastAIMode           bool   `json:"fast_ai_mode"`
+}
+
+func (ic *IngestConfig) UnmarshalJSON(data []byte) error {
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if s, ok := getStr(raw, "max_resolution", "maxResolution"); ok && s != "" {
+		if !strings.HasSuffix(strings.ToLower(s), "p") {
+			s += "p"
+		}
+		ic.MaxResolution = s
+	} else if n, ok := getInt(raw, "max_resolution", "maxResolution"); ok && n > 0 {
+		ic.MaxResolution = fmt.Sprintf("%dp", n)
+	} else {
+		ic.MaxResolution = "1080p"
+	}
+	if cf, ok := getInt(raw, "concurrent_fragments", "concurrentFragments"); ok && cf > 0 {
+		ic.ConcurrentFragments = cf
+	} else {
+		ic.ConcurrentFragments = 8
+	}
+	if lc, ok := getInt(raw, "live_chunk_duration_sec", "liveChunkDurationSec", "live_chunk_sec"); ok && lc > 0 {
+		ic.LiveChunkDurationSec = lc
+	} else {
+		ic.LiveChunkDurationSec = 180
+	}
+	if fa, ok := getBool(raw, "fast_ai_mode", "fastAiMode"); ok {
+		ic.FastAIMode = fa
+	}
+	return nil
+}
+
 type SystemConfig struct {
-	LLM                LLMConfig            `json:"llm"`
-	Whisper            WhisperConfig        `json:"whisper"`
-	Curator            CuratorConfig        `json:"curator"`
-	Studio             StudioDefaultsConfig `json:"studio"`
-	YoutubeCookiesPath *string              `json:"youtube_cookies_path,omitempty"`
+	OnboardingCompleted bool                 `json:"onboarding_completed"`
+	LLM                 LLMConfig            `json:"llm"`
+	Whisper             WhisperConfig        `json:"whisper"`
+	Ingest              IngestConfig         `json:"ingest"`
+	Curator             CuratorConfig        `json:"curator"`
+	Studio              StudioDefaultsConfig `json:"studio"`
+	YoutubeCookiesPath  *string              `json:"youtube_cookies_path,omitempty"`
 }
 
 func DefaultSystemConfig() SystemConfig {
 	return SystemConfig{
+		OnboardingCompleted: false,
 		LLM: LLMConfig{
 			Provider:        "ollama",
 			OllamaURL:       "http://localhost:11434",
 			OllamaModel:     "qwen2.5:7b",
+			GeminiModel:     "gemini-3.5-flash",
+			GroqModel:       "llama-3.3-70b-versatile",
+			OpenAIModel:     "gpt-4o-mini",
 			Temperature:     0.3,
 			DefaultHashtags: []string{"#gaming", "#clutch", "#streamer", "#twitch", "#shorts"},
 		},
 		Whisper: WhisperConfig{
-			DefaultModel:     "large-v3-turbo",
+			DefaultModel:     "base",
 			DevicePreference: "auto",
 			Language:         "pt",
 			VADFilter:        true,
 			VADThreshold:     0.35,
 			InitialPrompt:    "Transcrição em português do Brasil de gameplay, live stream, jogos e termos gamers: clutch, kill, capa, rusha, dropa, GG.",
+		},
+		Ingest: IngestConfig{
+			MaxResolution:        "1080p",
+			ConcurrentFragments:  8,
+			LiveChunkDurationSec: 180,
+			FastAIMode:           false,
 		},
 		Curator: CuratorConfig{
 			MinClipDuration:  25.0,
@@ -750,7 +978,55 @@ type LLMTestRequest struct {
 	Provider    string `json:"provider"`
 	OllamaURL   string `json:"ollama_url,omitempty"`
 	OllamaModel string `json:"ollama_model,omitempty"`
+	Model       string `json:"model,omitempty"`
 	APIKey      string `json:"api_key,omitempty"`
+}
+
+func (r *LLMTestRequest) UnmarshalJSON(data []byte) error {
+	var raw map[string]interface{}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	r.Provider, _ = getStr(raw, "provider", "active_provider", "activeProvider")
+	r.OllamaURL, _ = getStr(raw, "ollama_url", "ollamaUrl")
+	r.OllamaModel, _ = getStr(raw, "ollama_model", "ollamaModel")
+	r.Model, _ = getStr(raw, "model", "gemini_model", "geminiModel", "groq_model", "openai_model")
+	r.APIKey, _ = getStr(raw, "api_key", "apiKey")
+
+	geminiKey, _ := getStr(raw, "gemini_api_key", "geminiApiKey")
+	groqKey, _ := getStr(raw, "groq_api_key", "groqApiKey")
+	openaiKey, _ := getStr(raw, "openai_api_key", "openaiApiKey")
+
+	// Se o provedor veio vazio ou como "ollama", mas o usuário enviou uma API Key de nuvem, detecta automaticamente o provedor correto!
+	if r.Provider == "" || r.Provider == "ollama" {
+		if strings.HasPrefix(strings.TrimSpace(r.APIKey), "AIza") || strings.HasPrefix(strings.TrimSpace(r.APIKey), "AQ.") || strings.TrimSpace(geminiKey) != "" {
+			r.Provider = "gemini"
+			if r.APIKey == "" {
+				r.APIKey = strings.TrimSpace(geminiKey)
+			}
+		} else if strings.HasPrefix(strings.TrimSpace(r.APIKey), "gsk_") || strings.TrimSpace(groqKey) != "" {
+			r.Provider = "groq"
+			if r.APIKey == "" {
+				r.APIKey = strings.TrimSpace(groqKey)
+			}
+		} else if strings.HasPrefix(strings.TrimSpace(r.APIKey), "sk-") || strings.TrimSpace(openaiKey) != "" {
+			r.Provider = "openai"
+			if r.APIKey == "" {
+				r.APIKey = strings.TrimSpace(openaiKey)
+			}
+		}
+	}
+	if r.APIKey == "" {
+		switch strings.ToLower(r.Provider) {
+		case "gemini":
+			r.APIKey = strings.TrimSpace(geminiKey)
+		case "groq":
+			r.APIKey = strings.TrimSpace(groqKey)
+		case "openai":
+			r.APIKey = strings.TrimSpace(openaiKey)
+		}
+	}
+	return nil
 }
 
 type LLMTestResponse struct {
