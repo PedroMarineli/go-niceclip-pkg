@@ -37,13 +37,13 @@ func ParseDatabaseURL(rawURL string) Config {
 		rawURL = os.Getenv("DATABASE_URL")
 	}
 	if rawURL == "" {
-		rawURL = "postgres://niceclip:niceclip_secret@localhost:5432/niceclip_v4?sslmode=disable"
+		rawURL = "postgres://niceclip:" + os.Getenv("POSTGRES_PASSWORD") + "@localhost:5432/niceclip_v4?sslmode=disable"
 	}
 	cfg := Config{
 		Host:     "localhost",
 		Port:     "5432",
 		User:     "niceclip",
-		Password: "niceclip_secret",
+		Password: os.Getenv("POSTGRES_PASSWORD"),
 		Database: "niceclip_v4",
 	}
 	u, err := url.Parse(rawURL)
